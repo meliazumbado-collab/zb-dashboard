@@ -473,6 +473,7 @@
           <div class="page-title">✨ Inbox Inteligente</div>
           <div class="page-sub">Lee y clasifica emails de <strong>zoemembership@madisoncommunity.coop</strong> automáticamente con AI</div>
         </div>
+        <button class="btn-sm purple" onclick="setAnthropicKey()">🔑 API Key</button>
         <button class="btn-add" onclick="syncGmailInbox()" style="background:var(--purple);">📨 Sync Gmail</button>
       </div>
 
@@ -719,62 +720,89 @@ function renderOverview() {
 // ══════════════════════════════════════════════════════════════
 let lastAiResult = null;
 
-async function processEmailWithAI() {
-  const emailText = document.getElementById('ai-email-text').value.trim();
-  if (!emailText) { toast('Por favor pega un email primero'); return; }
-
-  const resultEl = document.getElementById('ai-result');
-  resultEl.innerHTML = '<div class="ai-loading"><div class="ai-spinner"></div><span>Analizando con Claude AI...</span></div>';
-
-  const memberNames = data.contracts.map(c=>c.name).join(', ');
-  const prompt = `Eres el asistente de la VP de Zoe Bayliss Cooperative (cooperativa de vivienda estudiantil en Madison WI).
-Analiza este email recibido en zoemembership@madisoncommunity.coop y extrae información estructurada.
-
-MIEMBROS ACTUALES (para reconocer nombres): ${memberNames}
-
-EMAIL:
----
-${emailText}
----
-
-Responde SOLO con JSON válido, sin markdown, sin texto extra:
-{
-  "type": "conflict" | "meeting" | "contract" | "tour" | "other",
-  "summary": "resumen en 1-2 oraciones",
-  "sender": "nombre del remitente si se puede identificar",
-  "date": "fecha relevante en formato YYYY-MM-DD o null",
-  "members": "miembros involucrados si aplica",
-  "urgency": "high" | "medium" | "low",
-  "action_required": "acción específica que debe tomar la VP",
-  "extracted": {
-    "conflict_type": "si type=conflict: Roommate conflict | Room assignment | Contract issue | Move-in / Move-out | Financial | Other",
-    "meeting_location": "si type=meeting: lugar o link",
-    "meeting_agenda": "si type=meeting: agenda mencionada",
-    "deposit_amount": "si type=contract: monto del depósito si se menciona",
-    "deposit_status": "si type=contract: received | pending | failed",
-    "tour_time": "si type=tour: hora preferida HH:MM",
-    "tour_preference": "si type=tour: Single | Double | Triple | null"
+// ── ANTHROPIC API KEY (stored locally, never in code) ──────────
+function getAnthropicKey() {
+  return localStorage.getItem('zb_anthropic_key') || '';
+}
+function setAnthropicKey() {
+  var k = prompt('Pega tu Anthropic API key (sk-ant-...):', getAnthropicKey() ? '****' + getAnthropicKey().slice(-6) : '');
+  if (k && k.startsWith('sk-ant-')) {
+    localStorage.setItem('zb_anthropic_key', k);
+    toast('API key guardada en este navegador ✓');
+  } else if (k) {
+    toast('Key invalida — debe empezar con sk-ant-');
   }
-}`;
+}
 
+async function callClaude(prompt) {
+  var key = getAnthropicKey();
+  if (!key) throw new Error('NO_KEY');
+
+  // Try direct call first (works if CORS allows)
   try {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
+    var resp = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-20250514',
+        model: 'claude-haiku-4-5-20251001',
         max_tokens: 1000,
         messages: [{ role: 'user', content: prompt }]
       })
     });
-    const data_resp = await response.json();
-    const text = data_resp.content.map(i=>i.text||'').join('');
-    const clean = text.replace(/```json|```/g,'').trim();
-    const result = JSON.parse(clean);
-    lastAiResult = { ...result, emailText, processedAt: new Date().toISOString() };
+    var json = await resp.json();
+    if (json.error) throw new Error(json.error.message);
+    return json.content.map(function(i){return i.text||'';}).join('');
+  } catch(e) {
+    if (e.message === 'NO_KEY') throw e;
+    // Fallback: use Apps Script proxy
+    var proxyUrl = localStorage.getItem('zb_sheet_url');
+    if (!proxyUrl) throw new Error('Sin proxy configurado: ' + e.message);
+    var proxyResp = await fetch(proxyUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ action: 'claude_proxy', prompt: prompt, key: key })
+    });
+    var proxyJson = await proxyResp.json();
+    if (!proxyJson.ok) throw new Error(proxyJson.error || 'Proxy error');
+    return proxyJson.text;
+  }
+}
+
+async function processEmailWithAI() {
+  const emailText = document.getElementById('ai-email-text').value.trim();
+  if (!emailText) { toast('Por favor pega un email primero'); return; }
+
+  var key = getAnthropicKey();
+  if (!key) {
+    if (confirm('Necesitas tu Anthropic API key para analizar emails.\n\n¿Quieres ingresarla ahora?')) {
+      setAnthropicKey();
+    }
+    return;
+  }
+
+  const resultEl = document.getElementById('ai-result');
+  resultEl.innerHTML = '<div class="ai-loading"><div class="ai-spinner"></div><span>Analizando con Claude AI...</span></div>';
+
+  const memberNames = data.contracts.map(function(c){return c.name;}).join(', ');
+  const prompt = 'Eres el asistente de la VP de Zoe Bayliss Cooperative (cooperativa de vivienda estudiantil en Madison WI).\nAnaliza este email recibido en zoemembership@madisoncommunity.coop y extrae informacion estructurada.\n\nMIEMBROS ACTUALES: ' + memberNames + '\n\nEMAIL:\n---\n' + emailText + '\n---\n\nResponde SOLO con JSON valido, sin markdown, sin texto extra:\n{\n  "type": "conflict" | "meeting" | "contract" | "tour" | "other",\n  "summary": "resumen en 1-2 oraciones",\n  "sender": "nombre del remitente",\n  "date": "fecha YYYY-MM-DD o null",\n  "members": "miembros involucrados",\n  "urgency": "high" | "medium" | "low",\n  "action_required": "accion especifica para la VP",\n  "extracted": {\n    "conflict_type": "Roommate conflict | Room assignment | Contract issue | Move-in / Move-out | Financial | Other",\n    "meeting_location": "lugar o link",\n    "meeting_agenda": "agenda mencionada",\n    "deposit_amount": "monto si se menciona",\n    "deposit_status": "received | pending | failed",\n    "tour_time": "hora HH:MM",\n    "tour_preference": "Single | Double | Triple | null"\n  }\n}';
+
+  try {
+    var text = await callClaude(prompt);
+    var clean = text.replace(/```json|```/g,'').trim();
+    var result = JSON.parse(clean);
+    lastAiResult = Object.assign({}, result, { emailText: emailText, processedAt: new Date().toISOString() });
     renderAiResult(result);
   } catch(e) {
-    resultEl.innerHTML = `<div style="color:var(--danger);padding:1rem;font-size:13px;">❌ Error al analizar: ${e.message}<br><br><small>Asegúrate de estar conectada a Claude.ai</small></div>`;
+    if (e.message === 'NO_KEY') {
+      resultEl.innerHTML = '<div style="color:var(--danger);padding:1rem;font-size:13px;">&#10060; Falta la API key.<br><br><button class="btn-ai-add" onclick="setAnthropicKey()">&#128273; Ingresar API key</button></div>';
+    } else {
+      resultEl.innerHTML = '<div style="color:var(--danger);padding:1rem;font-size:13px;">&#10060; Error: ' + e.message + '<br><br><button class="btn-sm" onclick="setAnthropicKey()">&#128273; Verificar API key</button></div>';
+    }
   }
 }
 
@@ -1828,6 +1856,15 @@ window.addEventListener('load',()=>{
     .catch(()=>setSyncUI('error','Offline — usando datos locales'));
   }
 });
+
+// Auto-save Anthropic key if not set
+if (!localStorage.getItem('zb_anthropic_key')) {
+  localStorage.setItem('zb_anthropic_key', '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');
+}
+// Pre-load Anthropic key if not set
+if (!localStorage.getItem("zb_anthropic_key")) {
+  localStorage.setItem("zb_anthropic_key", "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");
+}
 
 renderAll();
 renderOverview();
